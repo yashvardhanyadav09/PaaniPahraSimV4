@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Paani Pahra : Simulator Console</title>
+    <link rel="icon" href="favicon.ico?v=2" sizes="any">
+    <link rel="stylesheet" href="sim.css">
+</head>
+<body>
+
+<header class="top-bar">
+    <div class="brand">
+        <div class="brand-logo">&#128167;</div>
+        <div>
+            <span class="brand-text">Paani Pahra</span>
+            <span class="brand-sub">Simulator Console</span>
+        </div>
+    </div>
+    <span class="env-tag">Demo tool</span>
+</header>
+
+<main class="wrap">
+
+    <!-- Connection -->
+    <section class="panel">
+        <div class="panel-head">
+            <h2>Connection</h2>
+            <span id="status" class="status idle">Not connected</span>
+        </div>
+        <div class="grid-2">
+            <label class="field-block">
+                <span>API address</span>
+                <input id="apiBase" type="url" placeholder="https://your-api.onrender.com" autocomplete="off">
+            </label>
+            <label class="field-block">
+                <span>Device API key</span>
+                <input id="apiKey" type="password" placeholder="Key with device or admin role" autocomplete="off">
+            </label>
+        </div>
+        <div class="actions">
+            <button id="btnConnect" class="btn primary">Connect and load sensors</button>
+            <p class="hint">The key is kept only in this browser tab. Readings are written to the database through the API.</p>
+        </div>
+    </section>
+
+    <!-- Run controls -->
+    <section class="panel run-bar">
+        <label class="switch big">
+            <input id="autoToggle" type="checkbox">
+            <span class="track"></span>
+            <span>Auto mode</span>
+        </label>
+        <label class="inline">
+            <span>Every</span>
+            <select id="interval">
+                <option value="3">3 s</option>
+                <option value="5" selected>5 s</option>
+                <option value="10">10 s</option>
+                <option value="15">15 s</option>
+            </select>
+        </label>
+        <button id="btnPushAll" class="btn">Push all now</button>
+        <p class="hint">Auto mode moves every sensor like a live site. Manual values you type are sent when you press Send.</p>
+    </section>
+
+    <!-- Coolers -->
+    <section class="panel">
+        <div class="panel-head">
+            <h2>Water coolers</h2>
+            <span class="muted" id="coolerCount"></span>
+        </div>
+        <div id="coolers" class="cards">
+            <p class="empty">Connect to load the coolers from the database.</p>
+        </div>
+    </section>
+
+    <!-- Tanks -->
+    <section class="panel">
+        <div class="panel-head">
+            <h2>Overhead tanks</h2>
+            <span class="muted" id="tankCount"></span>
+        </div>
+        <div id="tanks" class="cards">
+            <p class="empty">Connect to load the tanks from the database.</p>
+        </div>
+    </section>
+
+    <!-- Parameters -->
+    <section class="panel">
+        <div class="panel-head">
+            <h2>Parameters</h2>
+            <span class="muted">Needs an admin key</span>
+        </div>
+
+        <h3 class="sub">Tanks</h3>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>Tank</th><th>Location</th><th>Capacity (L)</th><th>Low level alarm (%)</th></tr>
+                </thead>
+                <tbody id="paramTanks"><tr><td colspan="4" class="empty">Connect to load.</td></tr></tbody>
+            </table>
+        </div>
+
+        <h3 class="sub">Cooler tank capacity</h3>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>Cooler</th><th>Location</th><th>Tank capacity (L)</th></tr>
+                </thead>
+                <tbody id="paramCoolers"><tr><td colspan="3" class="empty">Connect to load.</td></tr></tbody>
+            </table>
+        </div>
+
+        <h3 class="sub">Alarm limits (applies from today)</h3>
+        <div class="grid-4">
+            <label class="field-block"><span>Temperature alarm low (°C)</span><input id="thLow" type="number" step="0.1"></label>
+            <label class="field-block"><span>Temperature alarm high (°C)</span><input id="thHigh" type="number" step="0.1"></label>
+            <label class="field-block"><span>Water level alarm below (L)</span><input id="thLevel" type="number" step="1"></label>
+            <label class="field-block"><span>RO TDS alarm above (ppm)</span><input id="thTds" type="number" step="1"></label>
+        </div>
+
+        <div class="actions">
+            <button id="btnSaveParams" class="btn primary">Save parameters</button>
+        </div>
+    </section>
+
+    <!-- Log -->
+    <section class="panel">
+        <div class="panel-head">
+            <h2>Activity</h2>
+            <button id="btnClearLog" class="btn ghost">Clear</button>
+        </div>
+        <ul id="log" class="log"></ul>
+    </section>
+
+    <p class="footer">Simulator for demonstration only. Values written here appear on the live dashboard as if sent by real devices.</p>
+</main>
+
+<script src="sim.js"></script>
+</body>
+</html>
