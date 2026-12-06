@@ -60,8 +60,26 @@
                 <option value="15">15 s</option>
             </select>
         </label>
+        <label class="inline">
+            <span>Demo speed</span>
+            <select id="speed">
+                <option value="1">1×</option>
+                <option value="5">5×</option>
+                <option value="10" selected>10×</option>
+                <option value="30">30×</option>
+            </select>
+        </label>
+        <label class="inline">
+            <span>Tap open for</span>
+            <select id="tapSeconds">
+                <option value="10">10 s</option>
+                <option value="20" selected>20 s</option>
+                <option value="30">30 s</option>
+                <option value="60">60 s</option>
+            </select>
+        </label>
         <button id="btnPushAll" class="btn">Push all now</button>
-        <p class="hint">Auto mode moves every sensor like a live site. Manual values you type are sent when you press Send.</p>
+        <p class="hint">TAP lowers the water level and changes temperature. RO and cooler switch on and off from the database. Auto mode changes only RO TDS. Camera alarms and controller status change only when you set them.</p>
     </section>
 
     <!-- Coolers -->

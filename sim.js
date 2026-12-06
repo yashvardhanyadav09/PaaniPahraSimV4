@@ -1,8 +1,9 @@
 /* =========================================================
    sim.js : Paani Pahra simulator console
    Sends sensor values to the API, which writes them to the database.
-   Coolers, tanks, locations, capacities and alarm limits all come
-   from the API catalog. Nothing about the site is written here.
+   Coolers, tanks, locations, capacities, limits, target temperatures,
+   outside temperature and the cooler / RO ON-OFF states all come from
+   the API catalog. Nothing about the site is typed into this file.
    ========================================================= */
 
 const CAMERA_ALARMS = [
@@ -12,11 +13,21 @@ const CAMERA_ALARMS = [
     ['CHAOS',          'Chaos']
 ];
 
+// Physical rates used by the TAP simulation (per simulated minute).
+// Simulated minutes = real seconds between steps / 60 x demo speed.
+const FLOW_LPM   = 2.5;   // tap draw, litres per minute (standard cooler tap)
+const REFILL_LPM = 8;     // RO refill into the cooler, litres per minute
+const TEMP_DOWN  = 0.6;   // °C per minute: cooler ON, RO OFF, tap open
+const TEMP_UP    = 1.0;   // °C per minute: cooler OFF, RO ON, tap open (towards outside temperature)
+const COOL_RATE  = 0.5;   // °C per minute: cooler ON, moving towards its target
+const TANK_INLET_LPM    = 15;   // overhead tank supply inlet, litres per minute
+const TANK_REFILL_BELOW = 0.9;  // inlet opens when a tank is below this share of its capacity
+
 const sim = {
-    catalog: null,   // last answer from GET /api/sim/catalog
+    catalog: null,   // last answer from GET /api/sim/catalog (refreshed every step)
     values: {},      // 'cooler:CODE' / 'tank:CODE' -> values shown and sent
     alarms: {},      // cooler code -> { ALARM_TYPE: true/false }
-    auto: false,
+    auto: false,     // auto mode: RO TDS moves and everything is sent every step
     timer: null,
     busy: false
 };
@@ -29,6 +40,9 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, ch =>
 const isNum = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
 const fmt = (v, d = 1) => isNum(v) ? Number(v).toLocaleString('en-IN', { maximumFractionDigits: d }) : '–';
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const speed = () => Number($('speed').value) || 10;
+const tapSeconds = () => Number($('tapSeconds').value) || 20;
+const intervalSeconds = () => Number($('interval').value) || 5;
 
 // ---------- Settings kept in this browser only ----------
 function loadSavedAddress() {
@@ -94,6 +108,7 @@ async function connect() {
         buildValues(sim.catalog);
         renderSensors();
         renderParameters();
+        restartLoop();
         setStatus(`Connected · ${sim.catalog.coolers.length} coolers, ${sim.catalog.tanks.length} tanks`, 'ok');
         logLine('Sensors loaded from the database', 'ok');
     } catch (err) {
@@ -112,7 +127,9 @@ function buildValues(cat) {
             tempC:   isNum(c.tempC) ? c.tempC : 12,
             tdsPpm:  isNum(c.tdsPpm) ? c.tdsPpm : 200,
             meterL:  isNum(c.meterL) ? c.meterL : 0,
-            online:  !!c.online
+            online:  !!c.online,
+            tapOpen: false,
+            tapUntil: 0
         };
         sim.alarms[c.code] = {};
     });
@@ -160,6 +177,14 @@ function coolerCardHtml(c) {
                 ${fieldHtml(key, 'tdsPpm', 'RO TDS', 'ppm', 1, v.tdsPpm)}
                 ${fieldHtml(key, 'meterL', 'Water meter', 'L', 1, v.meterL)}
             </div>
+            <div class="state-row">
+                <span class="pill" data-state="cooler">Cooler –</span>
+                <span class="pill" data-state="ro">RO –</span>
+            </div>
+            <div class="tap-row">
+                <button class="tap-btn" data-tap="${esc(key)}" aria-pressed="false">Open TAP - Water In Use</button>
+                <span class="tap-label" data-tap-label="${esc(key)}"></span>
+            </div>
             <div class="alarm-row" title="Camera (vision) alarms">${alarmButtons}</div>
             <div class="sim-card-foot">
                 <span class="muted">Capacity ${fmt(c.capacityL, 0)} L</span>
@@ -201,9 +226,11 @@ function renderSensors() {
         : '<p class="empty">No tanks in the database.</p>';
     $('coolerCount').textContent = `${cat.coolers.length} coolers`;
     $('tankCount').textContent = `${cat.tanks.length} tanks`;
+    updateStatePills();
+    updateTapButtons();
 }
 
-// Refresh input boxes from the values (used by auto mode, skips the box being typed in)
+// Refresh input boxes from the values (skips the box being typed in)
 function refreshInputs() {
     document.querySelectorAll('.sim-card[data-key]').forEach(card => {
         const v = sim.values[card.dataset.key];
@@ -214,6 +241,21 @@ function refreshInputs() {
             if (name === 'online') input.checked = !!v.online;
             else if (isNum(v[name])) input.value = Number(v[name]).toFixed(name === 'tempC' ? 1 : 0);
         });
+    });
+}
+
+// Cooler and RO state shown on each card (comes from the database)
+function updateStatePills() {
+    if (!sim.catalog) return;
+    sim.catalog.coolers.forEach(c => {
+        const card = document.querySelector(`.sim-card[data-key="cooler:${CSS.escape(c.code)}"]`);
+        if (!card) return;
+        const cool = card.querySelector('[data-state="cooler"]');
+        const ro = card.querySelector('[data-state="ro"]');
+        cool.textContent = `Cooler ${c.coolerOn ? 'ON' : 'OFF'}`;
+        cool.className = `pill ${c.coolerOn ? 'on' : 'off'}`;
+        ro.textContent = `RO ${c.roOn ? 'ON' : 'OFF'}`;
+        ro.className = `pill ${c.roOn ? 'on' : 'off'}`;
     });
 }
 
@@ -268,17 +310,13 @@ async function send(items, label) {
         logLine(`${label}: nothing sent (all controllers offline)`);
         return;
     }
-    if (sim.busy) return;
-    sim.busy = true;
     try {
         const res = await api('POST', '/api/sim/push', { items });
         const readings = items.filter(i => i.kind === 'cooler' || i.kind === 'tank').length;
-        logLine(`${label}: ${readings} reading(s) saved to the database`, 'ok');
-        (res.results || []).filter(r => r && !/saved/.test(r)).forEach(r => logLine(r));
+        if (readings) logLine(`${label}: ${readings} reading(s) saved to the database`, 'ok');
+        (res.results || []).filter(r => r && !/saved|heartbeat/.test(r)).forEach(r => logLine(r));
     } catch (err) {
         logLine(`${label} failed: ${err.message}`, 'error');
-    } finally {
-        sim.busy = false;
     }
 }
 
@@ -311,47 +349,225 @@ async function toggleAlarm(code, type, button) {
     }
 }
 
-// ---------- Auto mode: moves values the way a real site behaves ----------
-function stepValues() {
-    sim.catalog.coolers.forEach(c => {
-        const v = sim.values[`cooler:${c.code}`];
-        if (!v || !v.online) return;
-        const cap = c.capacityL || 2000;
-        const draw = Math.random() < 0.6 ? 5 + Math.random() * 25 : 0;   // litres this tick
-        v.levelL = Math.max(0, v.levelL - draw);
-        if (v.levelL < cap * 0.2) v.levelL = cap * 0.9;                   // refilled
-        v.meterL += draw;
-        v.tempC  = clamp(v.tempC + (Math.random() - 0.5) * 0.4, 10.5, 14.5);
-        v.tdsPpm = Math.round(clamp(v.tdsPpm + (Math.random() - 0.5) * 12, 150, 330));
-    });
-    sim.catalog.tanks.forEach(t => {
-        const v = sim.values[`tank:${t.code}`];
-        if (!v || !v.online) return;
-        const cap = t.capacityL || 2000;
-        const draw = Math.random() < 0.5 ? 20 + Math.random() * 60 : 0;
-        v.levelL = Math.max(0, v.levelL - draw);
-        if (v.levelL < cap * 0.25) v.levelL = cap * 0.95;                 // refilled
-        v.meterL += draw;
+// ---------- TAP: Open TAP - Water In Use ----------
+function openTap(code) {
+    const v = sim.values[`cooler:${code}`];
+    if (!v) return;
+    if (v.tapOpen) { closeTap(code, 'closed by you'); return; }
+    v.tapOpen = true;
+    v.tapUntil = Date.now() + tapSeconds() * 1000;
+    logLine(`TAP opened for ${code}, closes in ${tapSeconds()} s`, 'ok');
+    updateTapButtons();
+}
+
+function closeTap(code, reason) {
+    const v = sim.values[`cooler:${code}`];
+    if (!v || !v.tapOpen) return;
+    v.tapOpen = false;
+    v.tapUntil = 0;
+    logLine(`TAP closed for ${code} (${reason})`);
+    updateTapButtons();
+}
+
+function closeExpiredTaps() {
+    Object.keys(sim.values).forEach(key => {
+        const v = sim.values[key];
+        if (key.startsWith('cooler:') && v.tapOpen && Date.now() >= v.tapUntil) {
+            closeTap(key.split(':')[1], 'time up');
+        }
     });
 }
 
+function updateTapButtons() {
+    document.querySelectorAll('[data-tap]').forEach(btn => {
+        const key = btn.dataset.tap;
+        const v = sim.values[key];
+        const open = !!(v && v.tapOpen);
+        btn.classList.toggle('open', open);
+        btn.setAttribute('aria-pressed', String(open));
+        btn.textContent = open ? 'TAP OPEN · click to close' : 'Open TAP - Water In Use';
+        const label = document.querySelector(`[data-tap-label="${CSS.escape(key)}"]`);
+        if (label) {
+            label.textContent = open ? `closes in ${Math.max(0, Math.ceil((v.tapUntil - Date.now()) / 1000))} s` : '';
+        }
+    });
+}
+
+// ---------- Physics: how the cooler behaves, as a function of tap, RO and cooler state ----------
+// Rules (the cooler's state comes from the database):
+//   Water level : the tap falls at FLOW_LPM while open, from this cooler only. If the cooler
+//                 is empty the tap gives nothing, and the cooler waits for RO to refill it.
+//                 RO refills at REFILL_LPM, taking the water equally from ALL overhead tanks.
+//   Overhead tank: the supply inlet refills it at TANK_INLET_LPM while it is below TANK_REFILL_BELOW.
+//   Temperature :
+//     1. Cooler ON,  RO OFF, tap open  -> falls slowly (TEMP_DOWN), not below the target minimum.
+//     2. Cooler OFF, RO OFF, tap open  -> no change.
+//     3. Cooler OFF, RO ON,  tap open  -> rises (TEMP_UP) up to the outside temperature.
+//     4. Cooler ON in any other case   -> moves towards the cooler's target (COOL_RATE).
+//     5. Otherwise                      -> no change.
+// Returns true if the cooler's level, temperature or meter changed.
+function applyPhysics(c, dtMin) {
+    const key = `cooler:${c.code}`;
+    const v = sim.values[key];
+    const cap = c.capacityL || 0;
+    if (!v || !cap) return false;
+
+    const before = [v.levelL, v.tempC, v.meterL];
+    const tap = !!v.tapOpen;
+    const cooler = !!c.coolerOn;
+    const ro = !!c.roOn;
+
+    // Tap: draws only from this cooler. When the cooler is empty the tap gives nothing.
+    if (tap) {
+        const draw = Math.min(FLOW_LPM * dtMin, v.levelL);
+        v.levelL -= draw;
+        v.meterL += draw;
+    }
+
+    // RO: refills this cooler, taking the water equally from all overhead tanks.
+    if (ro) {
+        const want = Math.min(REFILL_LPM * dtMin, Math.max(0, cap - v.levelL));
+        if (want > 0) v.levelL += drawFromTanks(want);
+    }
+
+    // Temperature
+    const ambient = sim.catalog.ambientTempC;
+    const target = c.targetC;
+    if (cooler && tap && !ro) {
+        const floor = isNum(c.targetMinC) ? c.targetMinC : v.tempC;
+        v.tempC = Math.max(floor, v.tempC - TEMP_DOWN * dtMin);
+    } else if (cooler && isNum(target)) {
+        v.tempC = moveTowards(v.tempC, target, COOL_RATE * dtMin);
+    } else if (!cooler && tap && ro && isNum(ambient) && v.tempC < ambient) {
+        v.tempC = Math.min(ambient, v.tempC + TEMP_UP * dtMin);
+    }
+
+    return v.levelL !== before[0] || v.tempC !== before[1] || v.meterL !== before[2];
+}
+
+// Takes `amount` litres from the overhead tanks in equal shares.
+// If a tank runs short, its unused share is shared among the others.
+// Returns the litres actually taken.
+function drawFromTanks(amount) {
+    let remaining = amount;
+    let taken = 0;
+    let tanks = Object.keys(sim.values).filter(k => k.startsWith('tank:') && sim.values[k].levelL > 0);
+    while (remaining > 1e-9 && tanks.length) {
+        const share = remaining / tanks.length;
+        const stillHasWater = [];
+        tanks.forEach(k => {
+            const t = sim.values[k];
+            const part = Math.min(share, t.levelL);
+            t.levelL -= part;
+            t.meterL += part;      // counted on the tank's outlet meter
+            taken += part;
+            remaining -= part;
+            if (t.levelL > 1e-9) stillHasWater.push(k);
+        });
+        tanks = stillHasWater;
+    }
+    return taken;
+}
+
+// Supply inlet: a tank below TANK_REFILL_BELOW of its capacity is refilled.
+function applyTankInlet(t, dtMin) {
+    const v = sim.values[`tank:${t.code}`];
+    const cap = t.capacityL || 0;
+    if (!v || !cap) return;
+    if (v.levelL < cap * TANK_REFILL_BELOW) {
+        v.levelL = Math.min(cap, v.levelL + TANK_INLET_LPM * dtMin);
+    }
+}
+
+function moveTowards(value, goal, step) {
+    if (value > goal) return Math.max(goal, value - step);
+    if (value < goal) return Math.min(goal, value + step);
+    return value;
+}
+
+// ---------- Auto mode: RO TDS only ----------
+// Auto mode changes RO TDS only. Water level, temperature and meter change only
+// through the TAP button and the database's RO / cooler decisions.
+function stepTds() {
+    sim.catalog.coolers.forEach(c => {
+        const v = sim.values[`cooler:${c.code}`];
+        if (!v || !v.online) return;
+        v.tdsPpm = Math.round(clamp(v.tdsPpm + (Math.random() - 0.5) * 12, 180, 280));
+    });
+}
+
+// ---------- The simulation step ----------
+// Runs every interval once connected. Each step:
+//   1. reads the cooler and RO state from the database
+//   2. closes any tap whose time is up
+//   3. applies the physics (tap, RO refill, temperature)
+//   4. sends what changed (and everything, in auto mode)
 async function tick() {
     if (sim.busy || !sim.catalog) return;
-    stepValues();
-    refreshInputs();
-    await send(allItems(), 'Auto');
+    sim.busy = true;
+    try {
+        const fresh = await api('GET', '/api/sim/catalog');
+        sim.catalog.coolers = fresh.coolers;
+        sim.catalog.ambientTempC = fresh.ambientTempC;
+        updateStatePills();
+
+        closeExpiredTaps();
+
+        const dtMin = (intervalSeconds() / 60) * speed();
+        const changed = new Set();
+        const tankBefore = {};
+        sim.catalog.tanks.forEach(t => {
+            const v = sim.values[`tank:${t.code}`];
+            if (v) tankBefore[t.code] = [v.levelL, v.meterL];
+        });
+
+        sim.catalog.coolers.forEach(c => {
+            if (applyPhysics(c, dtMin)) changed.add(`cooler:${c.code}`);
+        });
+        sim.catalog.tanks.forEach(t => applyTankInlet(t, dtMin));
+        sim.catalog.tanks.forEach(t => {
+            const v = sim.values[`tank:${t.code}`];
+            const b = tankBefore[t.code];
+            if (v && b && (v.levelL !== b[0] || v.meterL !== b[1])) changed.add(`tank:${t.code}`);
+        });
+
+        if (sim.auto) stepTds();
+
+        const items = [];
+        Object.keys(sim.values).forEach(key => {
+            const v = sim.values[key];
+            if (!v || !v.online) return;
+            if (key.startsWith('cooler:')) {
+                if (sim.auto || changed.has(key)) items.push(...itemsFor(key));
+            } else if (changed.has(key)) {
+                items.push(...itemsFor(key));
+            } else if (sim.auto) {
+                items.push({ kind: 'heartbeat', device: `CTRL-${key.split(':')[1]}` });
+            }
+        });
+
+        refreshInputs();
+        updateTapButtons();
+        if (items.length) await send(items, sim.auto ? 'Auto' : 'Tap and RO update');
+    } catch (err) {
+        logLine(`Simulation step failed: ${err.message}`, 'error');
+    } finally {
+        sim.busy = false;
+    }
+}
+
+function restartLoop() {
+    clearInterval(sim.timer);
+    sim.timer = null;
+    if (!sim.catalog) return;
+    sim.timer = setInterval(tick, intervalSeconds() * 1000);
+    tick();
 }
 
 function setAuto(on) {
     sim.auto = on;
-    clearInterval(sim.timer);
-    sim.timer = null;
-    if (!on) { logLine('Auto mode off'); return; }
     if (!sim.catalog) { setStatus('Connect first', 'bad'); $('autoToggle').checked = false; sim.auto = false; return; }
-    const seconds = Number($('interval').value) || 5;
-    logLine(`Auto mode on, every ${seconds} s`, 'ok');
-    sim.timer = setInterval(tick, seconds * 1000);
-    tick();
+    logLine(on ? 'Auto mode on (RO TDS moves, all sensors sent each step)' : 'Auto mode off', on ? 'ok' : 'info');
 }
 
 // ---------- Parameters ----------
@@ -430,7 +646,10 @@ document.addEventListener('click', e => {
     if (send_btn) { sendOne(send_btn.dataset.send); return; }
 
     const alarm_btn = e.target.closest('[data-alarm]');
-    if (alarm_btn) { toggleAlarm(alarm_btn.dataset.code, alarm_btn.dataset.alarm, alarm_btn); }
+    if (alarm_btn) { toggleAlarm(alarm_btn.dataset.code, alarm_btn.dataset.alarm, alarm_btn); return; }
+
+    const tap_btn = e.target.closest('[data-tap]');
+    if (tap_btn) { openTap(tap_btn.dataset.tap.split(':')[1]); }
 });
 
 $('btnConnect').addEventListener('click', connect);
@@ -438,8 +657,10 @@ $('btnPushAll').addEventListener('click', () => send(allItems(), 'Push all'));
 $('btnSaveParams').addEventListener('click', saveParameters);
 $('btnClearLog').addEventListener('click', () => { $('log').innerHTML = ''; });
 $('autoToggle').addEventListener('change', e => setAuto(e.target.checked));
-$('interval').addEventListener('change', () => { if (sim.auto) setAuto(true); });
+$('interval').addEventListener('change', restartLoop);
 $('apiBase').addEventListener('change', () => saveAddress(baseUrl()));
+
+setInterval(updateTapButtons, 1000);   // countdown on open taps
 
 $('apiBase').value = loadSavedAddress();
 setStatus('Not connected', 'idle');
